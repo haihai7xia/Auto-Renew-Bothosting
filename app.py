@@ -444,7 +444,7 @@ def main():
 
     with SB(**sb_kwargs) as sb:
         try:
-            sb.set_window_size(1280, 900)
+            sb.set_window_size(1280, 720)
         except Exception:
             pass
             ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
@@ -482,6 +482,7 @@ def main():
                     try:
                         sb.uc_gui_click_captcha()
                         sb.sleep(5)
+                        print(f"🔎 兜底点击后 token 状态: {'已获取' if turnstile_token(sb) else '仍为空'}")
                     except Exception as e:
                         print(f"⚠️ uc_gui_click_captcha 失败: {e}")
             else:
