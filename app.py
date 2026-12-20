@@ -129,18 +129,25 @@ return document.querySelector(
 
 TS_COORDS_JS = """
 function findWidget(root) {
-    var els = root.querySelectorAll(
-        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
-    for (var i = 0; i < els.length; i++) {
-        var r = els[i].getBoundingClientRect();
-        if (r.width > 50 && r.height > 20) return els[i];
+    // 1. 优先精准匹配实际的 Turnstile iframe
+    var iframes = root.querySelectorAll('iframe[src*="challenges.cloudflare.com"]');
+    for (var i = 0; i < iframes.length; i++) {
+        var r = iframes[i].getBoundingClientRect();
+        if (r.width > 50 && r.height > 20) return iframes[i];
     }
+    // 2. 递归 Shadow DOM 查找
     var all = root.querySelectorAll('*');
     for (var j = 0; j < all.length; j++) {
         if (all[j].shadowRoot) {
             var f = findWidget(all[j].shadowRoot);
             if (f) return f;
         }
+    }
+    // 3. 兜底匹配外层容器
+    var boxes = root.querySelectorAll('.cf-turnstile, [id*="cf-chl"]');
+    for (var k = 0; k < boxes.length; k++) {
+        var br = boxes[k].getBoundingClientRect();
+        if (br.width > 50 && br.height > 20) return boxes[k];
     }
     return null;
 }
@@ -156,8 +163,11 @@ function boxFromTokenInput() {
 }
 var hit = findWidget(document) || boxFromTokenInput();
 if (!hit) return null;
+hit.scrollIntoView({block: 'center', inline: 'center'});
 var hr = hit.getBoundingClientRect();
-return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+// 如果容器比 300px 宽（通常是居中排版），按内部 300px 宽度推算左起 +30px
+var leftEdge = hr.width > 315 ? (hr.x + (hr.width - 300) / 2) : hr.x;
+return {cx: Math.round(leftEdge + 32), cy: Math.round(hr.y + hr.height / 2)};
 """
 
 def wait_turnstile_present(sb, timeout=12):
@@ -434,6 +444,9 @@ def main():
 
     with SB(**sb_kwargs) as sb:
         try:
+            sb.set_window_size(1280, 900)
+        except Exception:
+            pass
             ip = get_current_ip(PROXY_SERVER if IS_PROXY else "")
             print(f"📍 当前出口IP: {ip}")
         except Exception as e:
@@ -446,7 +459,7 @@ def main():
         print("🚀 启动浏览器...")
         try:
             print(f"🌐 访问 {BASE_URL}/auth/login")
-            sb.open(f"{BASE_URL}/auth/login")
+            sb.uc_open_with_reconnect(f"{BASE_URL}/auth/login", reconnect_time=5)
             sb.wait_for_ready_state_complete()
             sb.sleep(4)
 
@@ -464,12 +477,13 @@ def main():
 
             if wait_turnstile_present(sb, timeout=10):
                 if not handle_turnstile(sb):
-                    print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
+                    print("❌ 坐标点击 Turnstile 未通过，打印页面组件诊断并使用 UC 官方方法兜底...")
+                    diag_turnstile_dom(sb)
                     try:
-                        sb.cdp.click_captcha()
-                        sb.sleep(4)
+                        sb.uc_gui_click_captcha()
+                        sb.sleep(5)
                     except Exception as e:
-                        print(f"⚠️ 兜底点击失败: {e}")
+                        print(f"⚠️ uc_gui_click_captcha 失败: {e}")
             else:
                 print("ℹ️ 未检测到 Turnstile")
 
