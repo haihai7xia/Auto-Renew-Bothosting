@@ -163,13 +163,63 @@ def diag_turnstile_dom(sb):
     for line in str(snap).splitlines():
         print("   [diag] " + line)
 
-def solve_turnstile_cdp(sb, scope_selector="", timeout=60) -> bool:
+def _xdotool_click(x: int, y: int):
+    if os.name == "nt":
+        return
+    for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
+        try:
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls], capture_output=True, text=True, timeout=3)
+            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
+            if wids:
+                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]], timeout=3, stderr=subprocess.DEVNULL)
+                time.sleep(0.2)
+                break
+        except Exception:
+            pass
+    try:
+        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+    except Exception:
+        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+
+def _wait_turnstile_token(sb, scope_selector="", wait_sec=10) -> bool:
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        if turnstile_token(sb, scope_selector):
+            return True
+        sb.sleep(1)
+    return bool(turnstile_token(sb, scope_selector))
+
+def _get_turnstile_screen_xy(sb, scope_selector=""):
+    return js(sb, f"""
+        var sc = {f'document.querySelector({repr(scope_selector)})' if scope_selector else 'document'};
+        if (!sc) sc = document;
+        var el = sc.querySelector('iframe[src*="challenges.cloudflare.com"]') || sc.querySelector('.cf-turnstile');
+        if (!el) return null;
+        el.scrollIntoView({{block: 'center', inline: 'center'}});
+        var r = el.getBoundingClientRect();
+        if (r.width < 50 || r.height < 20) return null;
+        var left = r.width > 315 ? (r.x + (r.width - 300) / 2) : r.x;
+        var vx = Math.round(left + 30);
+        var vy = Math.round(r.y + r.height / 2);
+        var sx = window.screenX || 0;
+        var sy = window.screenY || 0;
+        var bar = Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0));
+        var side = Math.max(0, Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2));
+        return {{
+            vx: vx, vy: vy, sx: sx, sy: sy, bar: bar, side: side,
+            ax: vx + sx + side,
+            ay: vy + sy + bar
+        }};
+    """)
+
+def solve_turnstile_cdp(sb, scope_selector="", timeout=65) -> bool:
     print("🛡️ 处理 Turnstile 验证 (CDP Mode)...")
     if turnstile_token(sb, scope_selector):
         print("✅ Turnstile 已自动通过")
         return True
 
-    # 滚动到视野中央
     target_sel = f"{scope_selector} .cf-turnstile".strip() if scope_selector else ".cf-turnstile"
     js(sb, f"""
         var el = document.querySelector({repr(target_sel)}) || document.querySelector('.cf-turnstile');
@@ -177,54 +227,47 @@ def solve_turnstile_cdp(sb, scope_selector="", timeout=60) -> bool:
     """)
     sb.sleep(2)
 
-    deadline = time.time() + timeout
-    attempt = 0
-    while time.time() < deadline:
-        if turnstile_token(sb, scope_selector):
-            print("✅ Turnstile 已通过 (已获取 token)")
+    # 策略1：SeleniumBase 官方 CDP PyAutoGUI 过盾（自动计算地址栏偏移）
+    if hasattr(sb.cdp, "gui_click_captcha"):
+        print("🖱️ 第 1 次尝试: sb.cdp.gui_click_captcha()...")
+        try:
+            sb.cdp.gui_click_captcha()
+        except Exception as e:
+            print(f"⚠️ gui_click_captcha 异常: {e}")
+        if _wait_turnstile_token(sb, scope_selector, 10):
+            print("✅ Turnstile 已通过 (gui_click_captcha)")
             return True
 
-        attempt += 1
-        print(f"🖱️ 第 {attempt} 次尝试 CDP 过盾...")
+    # 策略2：精确换算屏幕绝对坐标（加上 screenX/screenY/地址栏高度 bar），用 PyAutoGUI 点击
+    box = _get_turnstile_screen_xy(sb, scope_selector)
+    if box and hasattr(sb.cdp, "gui_click_x_y"):
+        print(f"🖱️ 第 2 次尝试: 屏幕坐标点击 ({box['ax']}, {box['ay']}) [视口=({box['vx']},{box['vy']}), 栏高={box['bar']}]")
         try:
-            # 1. 官方 solve_captcha()
-            sb.solve_captcha()
-            sb.sleep(4)
-            if turnstile_token(sb, scope_selector):
-                print("✅ Turnstile 已通过 (solve_captcha)")
-                return True
+            sb.cdp.gui_click_x_y(int(box["ax"]), int(box["ay"]))
         except Exception as e:
-            print(f"⚠️ solve_captcha 异常: {e}")
-
-        # 2. 如果未通过，使用 CDP GUI 点击容器左侧复选框位置
-        try:
-            box = js(sb, f"""
-                var sc = {f'document.querySelector({repr(scope_selector)})' if scope_selector else 'document'};
-                if (!sc) sc = document;
-                var el = sc.querySelector('iframe[src*="challenges.cloudflare.com"]') || sc.querySelector('.cf-turnstile');
-                if (!el) return null;
-                el.scrollIntoView({{block: 'center', inline: 'center'}});
-                var r = el.getBoundingClientRect();
-                if (r.width < 50 || r.height < 20) return null;
-                var left = r.width > 315 ? (r.x + (r.width - 300) / 2) : r.x;
-                return {{x: Math.round(left + 32), y: Math.round(r.y + r.height / 2)}};
-            """)
-            if box and hasattr(sb.cdp, "gui_click_x_y"):
-                print(f"🖱️ CDP GUI 坐标点击 ({box['x']}, {box['y']})")
-                sb.cdp.gui_click_x_y(int(box["x"]), int(box["y"]))
-                sb.sleep(5)
-            elif hasattr(sb.cdp, "gui_click_element"):
-                print(f"🖱️ CDP GUI 点击元素 {target_sel}")
-                sb.cdp.gui_click_element(target_sel)
-                sb.sleep(5)
-        except Exception as e:
-            print(f"⚠️ CDP GUI 点击异常: {e}")
-
-        if turnstile_token(sb, scope_selector):
-            print("✅ Turnstile 已通过 (CDP GUI)")
+            print(f"⚠️ gui_click_x_y 异常: {e}")
+        if _wait_turnstile_token(sb, scope_selector, 10):
+            print("✅ Turnstile 已通过 (CDP 屏幕坐标)")
             return True
 
-        sb.sleep(3)
+    # 策略3：使用 xdotool 点击同一屏幕绝对坐标
+    box = _get_turnstile_screen_xy(sb, scope_selector) or box
+    if box:
+        print(f"🖱️ 第 3 次尝试: xdotool 点击 ({box['ax']}, {box['ay']})")
+        _xdotool_click(int(box["ax"]), int(box["ay"]))
+        if _wait_turnstile_token(sb, scope_selector, 10):
+            print("✅ Turnstile 已通过 (xdotool)")
+            return True
+
+    # 策略4：兜底调用 solve_captcha()
+    print("🖱️ 第 4 次尝试: sb.solve_captcha()...")
+    try:
+        sb.solve_captcha()
+    except Exception as e:
+        print(f"⚠️ solve_captcha 异常: {e}")
+    if _wait_turnstile_token(sb, scope_selector, 10):
+        print("✅ Turnstile 已通过 (solve_captcha)")
+        return True
 
     print("❌ Turnstile 验证未通过")
     diag_turnstile_dom(sb)
