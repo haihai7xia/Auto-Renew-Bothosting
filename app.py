@@ -212,8 +212,8 @@ def _get_turnstile_screen_xy(sb, scope_selector=""):
         var r = el.getBoundingClientRect();
         if (r.width < 50 || r.height < 20) return null;
         var left = r.width > 315 ? (r.x + (r.width - 300) / 2) : r.x;
-        var vx = Math.round(left + 30);
-        var vy = Math.round(r.y + r.height / 2);
+        var vx = Math.round(left + 22);
+        var vy = Math.round(r.y + 28);
         var sx = window.screenX || 0;
         var sy = window.screenY || 0;
         var bar = Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0));
@@ -246,9 +246,9 @@ def solve_turnstile_cdp(sb, scope_selector="", debug_img="debug_turnstile.png") 
 
     # 策略1：官方 gui_click_with_offset 直接点击 .cf-turnstile 左侧复选框 (30, 35)
     if hasattr(sb, "gui_click_with_offset"):
-        print(f"🖱️ 第 1 次尝试: gui_click_with_offset('{target_sel}', 30, 35)...")
+        print(f"🖱️ 第 1 次尝试: gui_click_with_offset('{target_sel}', 22, 28)...")
         try:
-            sb.gui_click_with_offset(target_sel, 30, 35)
+            sb.gui_click_with_offset(target_sel, 22, 28)
         except Exception as e:
             print(f"⚠️ gui_click_with_offset 异常: {e}")
         if _wait_turnstile_token(sb, scope_selector, 10):
