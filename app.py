@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, requests, subprocess,ctypes
+import os, re, sys, time, random, requests, subprocess, ctypes
+from datetime import datetime, timezone, timedelta
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
 EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录和通知使用
-PASSWORD      = os.environ.get("PASSWORD") or ""        # 主用密码登录方式, 失败时才使用,必须填写
+PASSWORD      = os.environ.get("PASSWORD") or ""        # 登录密码，必须填写
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
-TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token 
+TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
+SERVER_ID     = os.environ.get("SERVER_ID") or ""       # 可选：指定服务器ID（URL中的数字），留空则自动点击第一个服务器的 See
+FORCE_RENEW   = os.environ.get("FORCE_RENEW", "false").lower() == "true"  # 可选：设为 true 则忽略本地天数预判，强制尝试续期
 
-BASE_URL = "https://bot-hosting.net"
+BASE_URL = "https://dashboard.katabump.com"
 
 if not (EMAIL and PASSWORD):
     print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
@@ -39,10 +42,10 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
         else:
             masked_email = f"{name}@{domain}"
     else:
-        masked_email = EMAIL[:2] + '****' 
-    
+        masked_email = EMAIL[:2] + '****'
+
     lines = [
-        "🇫🇮 Bot-hosting 续期通知",
+        "🚀 KataBump 续期通知",
         "",
         f"{status}",
         f"👤 登录账户: {masked_email}",
@@ -72,6 +75,18 @@ def js(sb, script, default=None, errors=None):
                 errors.append(f"cdp.evaluate: {type(e2).__name__}: {e2}")
             return default
 
+def find_visible_selector(sb, selectors, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for sel in selectors:
+            try:
+                if sb.is_element_visible(sel):
+                    return sel
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return None
+
 # Turnstile 定位失败时的现场诊断快照
 def diag_turnstile_dom(sb, errors=None):
     snap = js(sb, """
@@ -98,8 +113,7 @@ def diag_turnstile_dom(sb, errors=None):
         for err in errors:
             print("   [diag][exec-error] " + str(err)[:200])
 
-#  页面注入脚本
-# Turnstile token（官方 JS 接口 或 表单隐藏域），未通过时为空串
+# 页面注入脚本 (Turnstile)
 TURNSTILE_TOKEN_JS = """
 try { if (window.turnstile && window.turnstile.getResponse) {
         var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
@@ -112,6 +126,7 @@ return document.querySelector(
     'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
 ) !== null;
 """
+
 TS_COORDS_JS = """
 function findWidget(root) {
     var els = root.querySelectorAll(
@@ -145,7 +160,6 @@ var hr = hit.getBoundingClientRect();
 return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
 """
 
-# Turnstile 脚本异步渲染，轮询等待组件出现
 def wait_turnstile_present(sb, timeout=12):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -277,7 +291,91 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
 def handle_turnstile(sb) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8)
-    
+
+# ---------- ALTCHA 处理（KataBump 续期弹窗专用） ----------
+def _altcha_verified(sb) -> bool:
+    js_check = """
+    var modal = document.querySelector('#renew-modal') || document;
+    var inp = modal.querySelector('input[name="altcha"]');
+    if (inp && inp.value && inp.value.length > 10) return true;
+    var w = modal.querySelector('.altcha[data-state="verified"], altcha-widget[data-state="verified"]');
+    if (w) return true;
+    var widgets = modal.querySelectorAll('altcha-widget');
+    for (var i = 0; i < widgets.length; i++) {
+        if (widgets[i].shadowRoot) {
+            var sw = widgets[i].shadowRoot.querySelector('.altcha[data-state="verified"], [data-state="verified"]');
+            if (sw) return true;
+        }
+    }
+    return false;
+    """
+    return bool(js(sb, js_check, False))
+
+def handle_altcha(sb, timeout=25) -> bool:
+    print("🛡️ 检测并处理 ALTCHA 验证...")
+    # 先判断弹窗内是否存在 ALTCHA
+    has_altcha = js(sb, """
+        var modal = document.querySelector('#renew-modal') || document;
+        return modal.querySelector('.altcha, altcha-widget, input[name="altcha"]') !== null;
+    """, False)
+    if not has_altcha:
+        print("ℹ️ 未检测到 ALTCHA 组件")
+        return True
+
+    if _altcha_verified(sb):
+        print("✅ ALTCHA 已处于通过状态")
+        return True
+
+    # 1. 尝试常规点击复选框
+    clicked = False
+    checkbox_selectors = [
+        '//div[@id="renew-modal"]//div[contains(@class, "altcha")]//input[@type="checkbox"]',
+        '#renew-modal .altcha input[type="checkbox"]',
+        '//div[contains(@class, "altcha")]//input[@type="checkbox"]',
+    ]
+    for sel in checkbox_selectors:
+        try:
+            if sb.is_element_present(sel):
+                sb.click(sel)
+                clicked = True
+                print("🖱️ 已点击 ALTCHA 复选框")
+                break
+        except Exception:
+            pass
+
+    # 2. 若常规点击未成功（例如 Shadow DOM 或元素被 label 遮挡），尝试 JS 点击
+    if not clicked:
+        clicked = bool(js(sb, """
+            function clickInRoot(root) {
+                var cb = root.querySelector('.altcha input[type="checkbox"], input[type="checkbox"]');
+                if (cb) { cb.click(); return true; }
+                var all = root.querySelectorAll('*');
+                for (var i = 0; i < all.length; i++) {
+                    if (all[i].shadowRoot && clickInRoot(all[i].shadowRoot)) return true;
+                }
+                return false;
+            }
+            var modal = document.querySelector('#renew-modal') || document;
+            return clickInRoot(modal);
+        """, False))
+        if clicked:
+            print("🖱️ 已通过 JS 点击 ALTCHA 复选框")
+
+    if not clicked:
+        print("❌ 未能找到或点击 ALTCHA 复选框")
+        return False
+
+    # 3. 轮询等待浏览器完成 PoW 工作量证明计算
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _altcha_verified(sb):
+            print("✅ ALTCHA 验证已通过 (已生成 token)")
+            return True
+        time.sleep(1)
+
+    print("⚠️ 等待 ALTCHA token 超时，将尝试继续提交")
+    return True
+
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
     proxies = None
@@ -287,68 +385,44 @@ def get_current_ip(proxy_server: str = "") -> str:
     response.raise_for_status()
     return response.text.strip()
 
-# 时间格式化
-def format_countdown(countdown_str: str) -> str:
-    try:
-        h, m, _ = countdown_str.split(':')
-        h = int(h)
-        m = int(m)
-        if h > 0:
-            return f"{h}h{m}min"
-        else:
-            return f"{m}min"
-    except:
-        return countdown_str
-
-# 归一化日期为 YYYY/MM/DD
-def normalize_date(date_str: str) -> str:
-    parts = date_str.split('/')
-    if len(parts) == 3:
-        if len(parts[2]) == 4:   # MM/DD/YYYY
-            return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
-        if len(parts[0]) == 4:   # YYYY/MM/DD
-            return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
-    return date_str
-
-DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
-
-# 获取过期日期
-DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
-def extract_expiry_date(page_source: str) -> str:
-    patterns = [
-        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
-        DATE_RE,                                # 兜底匹配
+# ---------- KataBump 日期解析 ----------
+def get_katabump_expiry(sb) -> str:
+    xpaths = [
+        '//div[contains(text(), "Expiry")]/following-sibling::div',
+        '//div[contains(normalize-space(), "Expiry")]/following-sibling::div[1]',
     ]
-    
-    for pattern in patterns:
-        match = re.search(pattern, page_source)
-        if match:
-            # match.group(1) 现在能准确拿到完整的日期字符串
-            return normalize_date(match.group(1))
-            
-    return None
-
-# 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
-def get_expiry_from_dom(sb) -> str:
-    for selector in ['span.st-meta', '.st-meta', '[class*="st-meta"]']:
+    for xp in xpaths:
         try:
-            if sb.is_element_present(selector):
-                match = re.search(DATE_RE, sb.get_text(selector))
-                if match:
-                    return normalize_date(match.group(1))
+            if sb.is_element_present(xp):
+                text = sb.get_text(xp).strip()
+                if text:
+                    return text
         except Exception:
             pass
+    return ""
+
+def parse_expiry_days_left(expiry_str: str):
+    if not expiry_str:
+        return None
+    clean_str = re.sub(r"\s+\d{1,2}:\d{2}(:\d{2})?.*$", "", expiry_str.strip())
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d", "%d %b %Y", "%d %B %Y", "%b %d, %Y"):
+        try:
+            dt = datetime.strptime(clean_str, fmt).date()
+            today_utc = datetime.now(timezone.utc).date()
+            return (dt - today_utc).days
+        except ValueError:
+            continue
     return None
 
 # 主流程
 def main():
     print("#" * 25)
-    print("   Bot-hosting 自动续期")
+    print("   KataBump 自动续期")
     print("#" * 25)
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
-    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true" 
+    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
 
@@ -366,208 +440,214 @@ def main():
             print(f"⚠️ 获取出口 IP 失败: {e}")
 
         login_ok = False
+        login_err = "账号密码登录失败"
 
-        # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
-        if EMAIL and PASSWORD:
-            print("🚀 启动浏览器...")
-            try:
-                print(f"🌐 访问 {BASE_URL}/login")
-                sb.open(f"{BASE_URL}/login")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
-                sb.sleep(12)  # 等待页面加载
-                print(f"📧 填写邮箱...")
-                sb.input('input[type="email"]', EMAIL)
-                sb.sleep(1)
-                print(f"🔑 填写密码...")
-                sb.input('input[type="password"]', PASSWORD)
-                sb.sleep(3)
-
-                if wait_turnstile_present(sb):
-                    if not handle_turnstile(sb):
-                        print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
-                        try:
-                            sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                            sb.sleep(4)
-                        except Exception as e:
-                            print(f"⚠️ 兜底点击失败: {e}")
-                        # sb.save_screenshot("turnstile_failed.png")
-                else:
-                    print("ℹ️ 未检测到 Turnstile")
-                sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
-                print("🖱️ 提交登录按钮")
-                sb.sleep(6)  # 等待页面加载
-                sb.wait_for_ready_state_complete()
-                sb.open(f"{BASE_URL}/dash/billings")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                current_url = sb.get_current_url()
-                current_title = sb.get_title()
-                print(f"📝 当前URL: {current_url}, Title: {current_title}")
-
-                if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
-                    login_ok = True
-                    print("✅ Password 登录成功,当前已到达账单页")
-                else:
-                    print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
-            except Exception as e:
-                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
-
-        if not login_ok:
-            send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
-            return
-
-        # 提取当前到期日期
-        sb.sleep(3)
+        # 1. 登录 KataBump
+        print("🚀 启动浏览器...")
         try:
-            page_source = sb.get_page_text() + "\n" + sb.get_page_source()
-        except Exception:
-            page_source = sb.get_page_source()
-        current_expiry = get_expiry_from_dom(sb) or extract_expiry_date(page_source)
-        if current_expiry:
-            print(f"📅 当前到期日期: {current_expiry}")
-        else:
-            print("⚠️ 未能提取当前到期日期")
+            print(f"🌐 访问 {BASE_URL}/auth/login")
+            sb.open(f"{BASE_URL}/auth/login")
+            sb.wait_for_ready_state_complete()
+            sb.sleep(4)
 
-        # 寻找外部续期按钮
-        outer_renew_selector = None
-        countdown_text = None
-        possible_selectors = [
-            'type:button("Renew free plan")',
-            'button:contains("Renew free plan")',
-            '[class*="btn btn-primary btn-sm"]',
-        ]
+            email_sel = find_visible_selector(sb, ['input#email', 'input[name="email"]', 'input[type="email"]'])
+            pwd_sel = find_visible_selector(sb, ['input#password', 'input[name="password"]', 'input[type="password"]'])
+            if not (email_sel and pwd_sel):
+                raise RuntimeError("未找到邮箱或密码输入框")
 
-        for selector in possible_selectors:
-            try:
-                if sb.is_element_visible(selector):
-                    button_text = sb.get_text(selector)
-                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
-                    if match:
-                        countdown_text = match.group(1)
-                        print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
-                        break
-                    elif "Renew" in button_text:
-                        outer_renew_selector = selector
-                        print(f"✅ 续期按钮可用: '{button_text}'")
-                        break
-            except Exception as e:
-                pass
+            print("📧 填写邮箱...")
+            sb.input(email_sel, EMAIL)
+            sb.sleep(1)
+            print("🔑 填写密码...")
+            sb.input(pwd_sel, PASSWORD)
+            sb.sleep(2)
 
-        # 点击外部续期按钮等待弹窗
-        if outer_renew_selector:
-            print("🔄 点击外部续期按钮，等待验证窗口...")
-            try:
-                sb.sleep(2)
-                sb.click(outer_renew_selector)
-                sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
-            except Exception as e:
-                print(f"❌ 点击外部按钮失败: {e}")
-                send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
-
-            # 处理弹窗中的 Turnstile
-            turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
-            if wait_turnstile_present(sb):
-                turnstile_passed = handle_turnstile(sb)
-                if not turnstile_passed:
-                    print("❌ Turnstile 验证失败，尝试兜底点击...")
+            if wait_turnstile_present(sb, timeout=10):
+                if not handle_turnstile(sb):
+                    print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
                     try:
-                        sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
+                        sb.cdp.click_captcha()
                         sb.sleep(4)
-                        turnstile_passed = bool(turnstile_token(sb))
                     except Exception as e:
                         print(f"⚠️ 兜底点击失败: {e}")
-                    # sb.save_screenshot("turnstile_failed.png")
             else:
                 print("ℹ️ 未检测到 Turnstile")
 
-            if not turnstile_passed:
-                print("❌ Turnstile 验证最终未通过，脚本退出")
-                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
-                return
+            sb.sleep(1)
+            submit_sel = find_visible_selector(sb, ['button#submit', 'button[type="submit"]'])
+            if not submit_sel:
+                raise RuntimeError("未找到登录提交按钮")
+            sb.click(submit_sel)
+            print("🖱️ 提交登录按钮")
+            sb.sleep(6)
+            sb.wait_for_ready_state_complete()
 
-            # 点击续期按钮
-            print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5) 
+            current_url = sb.get_current_url()
+            current_title = sb.get_title()
+            print(f"📝 当前URL: {current_url}, Title: {current_title}")
 
-            modal_button_clicked = False
-            try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
-                print("✅ 已点击续期按钮")
-            except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+            if "/dashboard" in current_url and "/auth/login" not in current_url:
+                login_ok = True
+                print("✅ 登录成功，已进入 Dashboard")
+            else:
+                if sb.is_element_visible('.alert-danger'):
+                    login_err = sb.get_text('.alert-danger').strip().replace('×', '').strip()
+                print(f"❌ 登录后未进入 Dashboard，当前URL: {current_url}, 错误: {login_err}")
+        except Exception as e:
+            login_err = f"{type(e).__name__}: {str(e)[:150]}"
+            print(f"❌ 登录过程异常: {login_err}")
 
-            sb.sleep(5)
-            sb.refresh()
-            print("⏳ 等待新的过期时间...")
+        if not login_ok:
+            send_telegram_message(format_notification("❌ 登录失败", error=login_err))
+            return
+
+        # 2. 进入服务器详情页
+        try:
+            sb.sleep(2)
+            if SERVER_ID:
+                target_sel = f'//a[contains(@href, "{SERVER_ID}")]'
+                if sb.is_element_present(target_sel):
+                    print(f"🔍 进入指定服务器 (ID: {SERVER_ID})...")
+                    sb.click(target_sel)
+                else:
+                    print(f"🔍 直接访问服务器详情页 (ID: {SERVER_ID})...")
+                    sb.open(f"{BASE_URL}/servers/edit?id={SERVER_ID}")
+            else:
+                see_xpath = '//a[contains(normalize-space(), "See")]'
+                sb.wait_for_element_present(see_xpath, timeout=15)
+                print("🔍 点击第一个服务器的 See 按钮...")
+                sb.click(see_xpath)
+
             sb.wait_for_ready_state_complete()
             sb.sleep(3)
+        except Exception as e:
+            err = f"无法进入服务器管理页: {type(e).__name__}: {str(e)[:120]}"
+            print(f"❌ {err}")
+            send_telegram_message(format_notification("❌ 续期失败", error=err))
+            return
 
-            # 提取新的到期日期和倒计时
-            try:
-                new_page_text = sb.get_page_text() + "\n" + sb.get_page_source()
-            except Exception:
-                new_page_text = sb.get_page_source()
-            new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
-            if new_match:
-                new_countdown = new_match.group(1)
-                print(f"✅ 续期成功！新的倒计时: {new_countdown}")
-                if new_expiry:
-                    print(f"📅 新的到期日期: {new_expiry}")
-                send_telegram_message(
-                    format_notification(
-                        "✅ 续期成功",
-                        extra=f"⏱️ 可续期时间: {format_countdown(new_countdown)}后",
-                        expiry_date=new_expiry or "（未获取到）"
-                    )
-                )
-            else:
-                if new_expiry and new_expiry != current_expiry:
-                    print(f"✅ 续期成功，到期日期已更新为: {new_expiry}")
-                    send_telegram_message(
-                        format_notification(
-                            "✅ 续期成功",
-                            extra="到期日期已更新",
-                            expiry_date=new_expiry
-                        )
-                    )
-                else:
-                    print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
-                    send_telegram_message(
-                        format_notification(
-                            "⚠️ 续期可能未成功",
-                            extra="请登录后台检查",
-                            expiry_date=current_expiry or "（未获取到）"
-                        )
-                    )
-
+        # 3. 提取到期日期
+        current_expiry = get_katabump_expiry(sb)
+        days_left = parse_expiry_days_left(current_expiry)
+        if current_expiry:
+            print(f"📅 当前到期日期: {current_expiry}" + (f" (距到期约 {days_left} 天)" if days_left is not None else ""))
         else:
-            if countdown_text:
-                friendly = format_countdown(countdown_text)
-                print(f"⏳ 未到续期时间，倒计时: {countdown_text} ({friendly})")
+            print("⚠️ 未能提取当前到期日期")
+
+        # KataBump 免费服务器周期为 4 天，若剩余 >= 3 天说明刚续过期不久，可直接跳过
+        if not FORCE_RENEW and days_left is not None and days_left >= 3:
+            print(f"⏳ 距离到期还有约 {days_left} 天，暂不需要续期")
+            send_telegram_message(
+                format_notification(
+                    "⏳ 未到续期时间",
+                    extra=f"📆 距离到期约 {days_left} 天，跳过本次操作",
+                    expiry_date=current_expiry
+                )
+            )
+            print("🏁 脚本执行完毕")
+            return
+
+        # 4. 点击外部 Renew 按钮打开验证弹窗
+        outer_renew_xpath = '//button[contains(normalize-space(), "Renew") and not(ancestor::div[@id="renew-modal"])]'
+        if not sb.is_element_visible(outer_renew_xpath):
+            print("ℹ️ 未找到可用的 Renew 按钮")
+            send_telegram_message(
+                format_notification(
+                    "ℹ️ 未找到续期按钮",
+                    extra="请手动登录面板检查服务器状态",
+                    expiry_date=current_expiry or "（未获取到）"
+                )
+            )
+            return
+
+        print("🔄 点击 Renew 按钮，等待验证弹窗...")
+        try:
+            sb.click(outer_renew_xpath)
+            sb.wait_for_element_visible('#renew-modal', timeout=15)
+            sb.sleep(2)
+        except Exception as e:
+            print(f"❌ 打开续期弹窗失败: {e}")
+            send_telegram_message(
+                format_notification("❌ 续期失败", error="点击 Renew 或加载弹窗出错", expiry_date=current_expiry or "（未获取到）")
+            )
+            return
+
+        # 5. 处理弹窗中的 ALTCHA 验证
+        if not handle_altcha(sb, timeout=25):
+            send_telegram_message(
+                format_notification("❌ 续期失败", error="ALTCHA 验证未通过", expiry_date=current_expiry or "（未获取到）")
+            )
+            return
+
+        # 6. 点击弹窗内的最终确认 Renew 按钮
+        print("🖱️ 点击弹窗内确认续期按钮...")
+        confirm_xpath = '//div[@id="renew-modal"]//button[@type="submit" and contains(normalize-space(), "Renew")]'
+        try:
+            sb.wait_for_element_clickable(confirm_xpath, timeout=10)
+            sb.click(confirm_xpath)
+        except Exception:
+            # 兜底点击弹窗内 submit 按钮
+            sb.click('#renew-modal button[type="submit"]')
+
+        sb.sleep(5)
+        sb.wait_for_ready_state_complete()
+
+        # 7. 检查结果（错误提示 / 成功提示 / 到期日期变化）
+        alert_danger = ""
+        if sb.is_element_visible('.alert-danger'):
+            alert_danger = sb.get_text('.alert-danger').strip().replace('×', '').strip()
+
+        if alert_danger:
+            lower_msg = alert_danger.lower()
+            # 如果是还未到可续期时间的提示，归类为“未到续期时间”而非报错
+            if any(k in lower_msg for k in ["can't renew", "cannot renew", "yet", "before", "cooldown", "already"]):
+                print(f"⏳ 服务器返回提示(未到续期时间): {alert_danger}")
                 send_telegram_message(
                     format_notification(
                         "⏳ 未到续期时间",
-                        extra=f"⏱️ 可续期时间: {friendly}后",
+                        extra=f"💬 面板提示: {alert_danger}",
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
             else:
-                print("ℹ️ 未找到续期按钮或倒计时，状态未知")
+                print(f"❌ 续期失败，面板报错: {alert_danger}")
                 send_telegram_message(
                     format_notification(
-                        "ℹ️ 无需续期",
-                        extra="当前状态未知，请手动检查",
+                        "❌ 续期失败",
+                        error=alert_danger,
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
+            print("🏁 脚本执行完毕")
+            return
+
+        alert_success = ""
+        if sb.is_element_visible('.alert-success'):
+            alert_success = sb.get_text('.alert-success').strip().replace('×', '').strip()
+
+        sb.refresh()
+        sb.wait_for_ready_state_complete()
+        sb.sleep(3)
+        new_expiry = get_katabump_expiry(sb)
+
+        if alert_success or (new_expiry and new_expiry != current_expiry):
+            print(f"✅ 续期成功！原到期: {current_expiry} -> 新到期: {new_expiry}")
+            send_telegram_message(
+                format_notification(
+                    "✅ 续期成功",
+                    extra=f"💬 面板提示: {alert_success}" if alert_success else "到期时间已顺延",
+                    expiry_date=new_expiry or current_expiry or "（未获取到）"
+                )
+            )
+        else:
+            print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
+            send_telegram_message(
+                format_notification(
+                    "⚠️ 续期结果未知",
+                    extra="到期日期未检测到变化，请登录面板确认",
+                    expiry_date=new_expiry or current_expiry or "（未获取到）"
+                )
+            )
 
         print("🏁 脚本执行完毕")
 
